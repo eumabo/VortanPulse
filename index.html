@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Vortan Pulse</title>
+<meta name="claude:search" content="Protótipo visual do Vortan Pulse, um SaaS de gestão de orçamentos e recuperação de clientes. Tem painel, orçamentos, clientes, recuperação, acompanhamentos e configurações, em tema claro e escuro. Visual limpo em azul, parecido com um CRM ou painel de vendas para pequenas empresas.">
+</head>
+<body>
+<section id="auth-screen" hidden></section>
+<div class="app" hidden>
+<aside><div class="logo" id="lg"></div><nav id="nav"></nav><div class="sp"></div></aside>
+<main>
+<div class="top">
+<div class="search"><span id="si"></span><input id="q" type="search" placeholder="Buscar clientes, orçamentos…" aria-label="Buscar"></div>
+<button class="btn" id="th" title="Alternar tema" aria-label="Alternar tema"></button>
+<div class="co"><span id="co">Minha empresa</span><div class="av" role="img" aria-label="Empresa">VP</div></div>
+</div>
+<div id="conflict" class="note" role="alert" hidden></div>
+<div id="v"></div>
+</main>
+</div>
+<div id="toast" role="status"></div>
+<script type="module" src="/src/main.js"></script>
+</body>
+</html>
