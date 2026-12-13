@@ -22,6 +22,7 @@ Sem as originais em `supabase/migrations/`, `supabase db push` reclama de versõ
 | 2 | `20261212100000_vortan_intelligence.sql` | `public.workspaces(id uuid)`, `public.workspace_members(workspace_id, user_id)`, `public.workspace_data(workspace_id, data jsonb)`, `auth.uid()`, roles `anon`/`authenticated`/`service_role` |
 | 3 | `20261213000000_vortan_billing.sql` | `public.workspaces(id)`, `auth.users(id)` e tudo da migração 2 |
 | 4 | `20261214000000_vortan_automation_limits_and_revenue.sql` | tudo das migrações 2 e 3 |
+| 5 | `20261215000000_vortan_ai_credits.sql` | tudo das migrações 2, 3 e 4 |
 
 Todas usam `create table`/`create function` sem `if not exists`: aplique cada uma **uma única vez**, em homologação primeiro.
 Elas não alteram nem apagam tabelas base. Ao aplicar a 4ª, os planos recebem limite inicial de automações 1 / 3 / 4

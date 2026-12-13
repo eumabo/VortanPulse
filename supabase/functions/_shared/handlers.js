@@ -1,5 +1,6 @@
 // Funções de backend. Dependências injetadas (env, admin, userClient, fetchFn) para permitir testes.
-import { aiConfig, generateText } from './ai.js';
+import { aiConfig, generateText, buildInput, SYSTEM } from './ai.js';
+import { computeCost, maxCost } from './pricing.js';
 import { waConfig, sendWhatsApp, validSignature, safeEqual } from './whatsapp.js';
 import { DEFAULT_SETTINGS, CATEGORIES, findOpportunities, draftMessage, renderWaTemplate, templateParams, isOptOut, isComplaint } from './core.js';
 
@@ -29,18 +30,32 @@ export async function assistantHandler(req, { env, admin, userClient, fetchFn })
   const cut = (v, n) => String(v ?? '').slice(0, n);
   const facts = { empresa: cut(data.company, 80), cliente: cut(client.name.split(' ')[0], 40), situacao: CATEGORIES[body.category], orcamentos: quotes.slice(0, 5).map(q => ({ numero: q.id, descricao: cut(q.description, 200), data: cut(q.date, 10), status: cut(q.status, 30) })) };
   const draft = draftMessage({ category: body.category, client, company: data.company, quote: quotes.find(q => q.id === Number(body.quoteId)), recoveryText: data.message });
-  // Reserva antes de chamar o provedor; a função só é executável pelo backend.
+  // Reserva o teto de custo antes de chamar o provedor. Valores vindos do navegador (créditos, custo, modelo) são ignorados.
   const service = admin();
   const ref = /^[0-9a-f-]{36}$/i.test(body.requestId || '') ? body.requestId : crypto.randomUUID();
-  const reserved = await service.rpc('vi_reserve_ai', { p_ws: body.workspaceId, p_user: auth.user.id, p_ref: ref });
+  const short = cut(draft, 600);
+  const ceiling = maxCost(ai.model, [SYSTEM, buildInput(facts, short)], ai.usdBrl);
+  const reserved = await service.rpc('vi_ai_reserve', { p_ws: body.workspaceId, p_user: auth.user.id, p_ref: ref, p_credits: ceiling.credits, p_max_cost_brl: ceiling.costBrl });
   if (reserved.error || !reserved.data) return json({ error: reserved.error?.code === '23505' ? 'Pedido já processado.' : reserved.error?.message || 'Sem créditos.' }, 429);
+  const settle = async (cost, usage) => {
+    const r = await service.rpc('vi_ai_settle', { p_id: reserved.data, p_credits: cost.credits, p_model: ai.model,
+      p_in: usage?.input ?? null, p_cached: usage?.cached ?? null, p_cache_write: usage?.cacheWrite ?? null, p_out: usage?.output ?? null,
+      p_cost_usd: cost.costUsd, p_cost_brl: cost.costBrl, p_usd_brl: cost.usdBrl });
+    if (r.error) console.error('cobrança de IA', r.error.message);   // a reserva vence sozinha no banco
+  };
+  const free = { credits: 0, costUsd: '0', costBrl: '0', usdBrl: ceiling.usdBrl };
+  // Marca "enviado": se a função cair depois daqui, a reserva vencida é cobrada; antes daqui, é devolvida.
+  const started = await service.rpc('vi_ai_start', { p_id: reserved.data });
+  if (started.error || !started.data) { await settle(free); return json({ error: 'Não foi possível iniciar a geração.' }, 503); }
   const meta = {};
   let out;
-  try { out = json({ text: await generateText(ai, facts, cut(draft, 600), fetchFn, meta) }); }
+  try { out = json({ text: await generateText(ai, facts, short, fetchFn, meta) }); }
   catch (e) { out = json({ error: e.message }, 502); }
-  // Se a confirmação falhar, a reserva continua contando contra o limite.
-  const settled = await service.rpc('vi_settle_usage', { p_id: reserved.data, p_charge: meta.billed !== false, p_provider: ai.provider, p_model: ai.model, p_in: meta.input ?? null, p_out: meta.output ?? null });
-  if (settled.error) console.error('cobrança de IA', settled.error.message);
+  let cost = free;
+  if (meta.billed !== false) {   // sem consumo informado (rede/tempo esgotado): cobra o teto reservado
+    try { cost = meta.usage ? computeCost(ai.model, meta.usage, ai.usdBrl) : ceiling; } catch { cost = ceiling; }
+  }
+  await settle(cost, meta.usage);
   return out;
 }
 

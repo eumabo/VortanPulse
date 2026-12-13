@@ -45,7 +45,7 @@ where table_schema = 'public' and table_name like 'intelligence\_%' and (grantee
 select proname, has_function_privilege('anon', oid, 'execute') as anon, has_function_privilege('authenticated', oid, 'execute') as authenticated
 from pg_proc where pronamespace = 'public'::regnamespace and proname like 'vi\_%' order by 1;
 
--- 10) Controle financeiro. Esperado: 8 linhas (billing_* x7 e platform_admins) com rls_enabled = true.
+-- 10) Controle financeiro. Esperado: 10 linhas (billing_* x9 e platform_admins) com rls_enabled = true.
 select relname, relrowsecurity as rls_enabled from pg_class where relnamespace = 'public'::regnamespace and relkind = 'r' and (relname like 'billing\_%' or relname = 'platform_admins') order by 1;
 -- 11) Esperado: nenhuma linha.
 select grantee, table_name, privilege_type from information_schema.role_table_grants
@@ -59,7 +59,7 @@ where p.pronamespace = 'public'::regnamespace and p.prosecdef and not exists (se
 -- 14) Funções vi_* que usuários logados podem executar além da lista permitida. Esperado: nenhuma linha.
 select p.oid::regprocedure as funcao from pg_proc p
 where p.pronamespace = 'public'::regnamespace and p.proname like 'vi\_%' and has_function_privilege('authenticated', p.oid, 'execute')
-  and p.proname <> all (array['vi_save_settings','vi_set_contact','vi_create_message','vi_edit_message','vi_approve_message','vi_reject_message','vi_confirm_manual_send','vi_record_reply','vi_set_outcome','vi_usage_summary','vi_is_platform_admin','vi_admin_overview','vi_admin_history','vi_admin_save_plan','vi_admin_save_rate','vi_admin_set_account','vi_admin_grant','vi_admin_refund','vi_admin_finance','vi_admin_record_payment']);
+  and p.proname <> all (array['vi_save_settings','vi_set_contact','vi_create_message','vi_edit_message','vi_approve_message','vi_reject_message','vi_confirm_manual_send','vi_record_reply','vi_set_outcome','vi_usage_summary','vi_is_platform_admin','vi_admin_overview','vi_admin_history','vi_admin_save_plan','vi_admin_save_rate','vi_admin_set_account','vi_admin_grant','vi_admin_refund','vi_admin_finance','vi_admin_record_payment','vi_ai_history','vi_create_topup_order','vi_admin_set_cycle']);
 -- 15) Funções SECURITY DEFINER do Pulse (qualquer nome) executáveis por visitantes (anon). Esperado: nenhuma linha.
 select p.oid::regprocedure as funcao from pg_proc p where p.pronamespace = 'public'::regnamespace and p.prosecdef and has_function_privilege('anon', p.oid, 'execute');
 -- 16) Tabelas do schema public com RLS DESLIGADA. Esperado: nenhuma linha (ou apenas tabelas que você sabe que são públicas).

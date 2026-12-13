@@ -203,6 +203,12 @@ describe('créditos e painel Vortan (tela, com Supabase simulado)', () => {
     expect($('#v').textContent).toContain('IA: 80% do limite mensal');
     expect($('#v').textContent).toContain('WhatsApp (API): limite mensal atingido. Consumo bloqueado.');
   });
+  it('créditos de IA: Básico vê o aviso; plano pago vê saldo, barra e recarga', async () => {
+    await start({ db: { usage: { ai: b(0, { plan_id: 'basico' }), whatsapp: b(0) } } }); await go('#inteligencia'); await tick(30);
+    expect($('#v').textContent).toContain('somente nos planos pagos'); expect($('#ai-buy')).toBeNull();
+    await start({ db: { usage: { ai: b(0, { plan: 'Profissional', plan_id: 'profissional', month_limit: 10000, available: 0, received: 10000, used: 10000 }), whatsapp: b(0) } } }); await go('#inteligencia'); await tick(30);
+    expect($('#v').textContent).toContain('Créditos de IA esgotados.'); expect($('progress').getAttribute('value')).toBe('10000'); expect($('#ai-buy')).not.toBeNull();
+  });
   it('empresa comum não vê o painel administrativo', async () => {
     await start({ db: { overview } }); await go('#admin'); await tick(30);
     expect($('#nav').textContent).not.toContain('Admin Vortan'); expect($('#v').textContent).not.toContain('Empresas');

@@ -110,6 +110,12 @@ begin
   insert into _ctx values (w, u, o, real);
 end $$;
 
+-- IA: cada reserva do teste vale 1 crédito, então "limite N" continua significando N reservas.
+create function pg_temp.ai_reserve(p_ws uuid, p_user uuid, p_ref text) returns uuid language sql as $$
+  select public.vi_ai_reserve(p_ws, (select member from _ctx), p_ref, 1, 0.10) $$;
+create function pg_temp.ai_settle(p_id uuid, p_charge boolean, p_provider text, p_model text, p_in int, p_out int) returns void language sql as $$
+  select public.vi_ai_settle(p_id, case when p_charge then 1 else 0 end, p_model, p_in, 0, 0, p_out, 0, case when p_charge then 0.10 else 0 end, 6); $$;
+
 -- =====================================================================================================================
 -- 1. Sem plano, limite mensal, referência duplicada e estorno (IA)
 -- =====================================================================================================================
@@ -117,14 +123,14 @@ do $$
 declare ws uuid; a uuid;
 begin
   select _ctx.ws into ws from _ctx; perform pg_temp.reset_ws(ws);
-  perform pg_temp.expect_error(format('select public.vi_reserve_ai(%L, null, ''t0'')', ws), 'Empresa sem plano ativo%');
-  perform pg_temp.acct(ws, 'basico', 2, 10, 1, 10);
-  a := public.vi_reserve_ai(ws, null, 't1');
-  perform pg_temp.expect_error(format('select public.vi_reserve_ai(%L, null, ''t1'')', ws), '%duplicate key%');        -- mesma referência
-  perform public.vi_reserve_ai(ws, null, 't2');
-  perform pg_temp.expect_error(format('select public.vi_reserve_ai(%L, null, ''t3'')', ws), 'Limite mensal de créditos atingido.');
-  perform public.vi_settle_usage(a, false, null, null, null, null);                                                          -- estorno libera 1
-  perform public.vi_reserve_ai(ws, null, 't4');
+  perform pg_temp.expect_error(format('select pg_temp.ai_reserve(%L, null, ''t0'')', ws), 'Empresa sem plano ativo%');
+  perform pg_temp.acct(ws, 'profissional', 2, 10, 1, 10);
+  a := pg_temp.ai_reserve(ws, null, 't1');
+  perform pg_temp.expect_error(format('select pg_temp.ai_reserve(%L, null, ''t1'')', ws), '%duplicate key%');        -- mesma referência
+  perform pg_temp.ai_reserve(ws, null, 't2');
+  perform pg_temp.expect_error(format('select pg_temp.ai_reserve(%L, null, ''t3'')', ws), 'Créditos de IA insuficientes.');
+  perform pg_temp.ai_settle(a, false, null, null, null, null);                                                          -- estorno libera 1
+  perform pg_temp.ai_reserve(ws, null, 't4');
   perform pg_temp.eq('mensal usado', pg_temp.bal(ws, 'ai', 'month_used'), 2);
   raise notice 'OK 1: sem plano, limite mensal, referência duplicada, estorno';
 end $$;
@@ -136,18 +142,18 @@ do $$
 declare ws uuid; d1 uuid; m1 uuid; m2 uuid; m3 uuid; y date;
 begin
   select _ctx.ws into ws from _ctx; perform pg_temp.reset_ws(ws);
-  perform pg_temp.acct(ws, 'basico', 100, 2, 100, 2);
-  d1 := public.vi_reserve_ai(ws, null, 'd1'); perform public.vi_reserve_ai(ws, null, 'd2');
-  perform pg_temp.expect_error(format('select public.vi_reserve_ai(%L, null, ''d3'')', ws), 'Limite diário de créditos atingido.');
+  perform pg_temp.acct(ws, 'profissional', 100, 2, 100, 2);
+  d1 := pg_temp.ai_reserve(ws, null, 'd1'); perform pg_temp.ai_reserve(ws, null, 'd2');
+  perform pg_temp.expect_error(format('select pg_temp.ai_reserve(%L, null, ''d3'')', ws), 'Limite diário de créditos atingido.');
   perform pg_temp.eq('dia usado', pg_temp.bal(ws, 'ai', 'day_used'), 2);
   -- consumo de ontem não conta no limite de hoje
   y := public.vi_today() - 1;
   insert into public.billing_usage (workspace_id, resource, state, ref_key, day, month) values (ws, 'ai', 'confirmado', 'ontem', y, date_trunc('month', y)::date);
   perform pg_temp.eq('ontem não conta hoje', pg_temp.bal(ws, 'ai', 'day_used'), 2);
-  perform public.vi_settle_usage(d1, false, null, null, null, null);                                                         -- estorno libera 1 no dia
-  perform public.vi_reserve_ai(ws, null, 'd4');
+  perform pg_temp.ai_settle(d1, false, null, null, null, null);                                                         -- estorno libera 1 no dia
+  perform pg_temp.ai_reserve(ws, null, 'd4');
   -- WhatsApp: o gatilho da fila aplica o mesmo limite diário
-  perform pg_temp.reset_ws(ws); perform pg_temp.acct(ws, 'basico', 100, 100, 100, 2); perform pg_temp.queue_ready(ws);
+  perform pg_temp.reset_ws(ws); perform pg_temp.acct(ws, 'profissional', 100, 100, 100, 2); perform pg_temp.queue_ready(ws);
   m1 := pg_temp.mk_msg(ws, 1); m2 := pg_temp.mk_msg(ws, 2);
   perform pg_temp.expect_error(format('select pg_temp.mk_msg(%L, 3)', ws), 'Limite diário de créditos atingido.');
   update public.intelligence_messages set status = 'cancelada' where id = m1;                                                -- cancelar estorna
@@ -163,24 +169,24 @@ do $$
 declare ws uuid; u uuid; e0 uuid; e1 uuid; e2 uuid;
 begin
   select _ctx.ws, _ctx.member into ws, u from _ctx; perform pg_temp.reset_ws(ws);
-  perform pg_temp.acct(ws, 'basico', 1, 10, 1, 10);
-  insert into public.billing_grants (workspace_id, resource, amount, reason, request_id, granted_by) values (ws, 'ai', 2, 'teste', gen_random_uuid(), u);
-  e0 := public.vi_reserve_ai(ws, null, 'x0'); e1 := public.vi_reserve_ai(ws, null, 'x1'); e2 := public.vi_reserve_ai(ws, null, 'x2');
+  perform pg_temp.acct(ws, 'profissional', 1, 10, 1, 10);
+  insert into public.billing_grants (unit, workspace_id, resource, amount, reason, request_id, granted_by) values ('credito', ws, 'ai', 2, 'teste', gen_random_uuid(), u);
+  e0 := pg_temp.ai_reserve(ws, null, 'x0'); e1 := pg_temp.ai_reserve(ws, null, 'x1'); e2 := pg_temp.ai_reserve(ws, null, 'x2');
   perform pg_temp.eq('franquia primeiro', (select from_extra from public.billing_usage where id = e0), false);
   perform pg_temp.eq('extra depois', (select from_extra from public.billing_usage where id = e1), true);
   perform pg_temp.eq('saldo extra zerado', pg_temp.bal(ws, 'ai', 'extra'), 0);
-  perform pg_temp.expect_error(format('select public.vi_reserve_ai(%L, null, ''x3'')', ws), 'Limite mensal de créditos atingido.');
-  perform public.vi_settle_usage(e1, false, null, null, null, null);                                                         -- estornar um extra devolve o extra
+  perform pg_temp.expect_error(format('select pg_temp.ai_reserve(%L, null, ''x3'')', ws), 'Créditos de IA insuficientes.');
+  perform pg_temp.ai_settle(e1, false, null, null, null, null);                                                         -- estornar um extra devolve o extra
   perform pg_temp.eq('extra devolvido', pg_temp.bal(ws, 'ai', 'extra'), 1);
-  perform public.vi_reserve_ai(ws, null, 'x4');
+  perform pg_temp.ai_reserve(ws, null, 'x4');
   -- extras respeitam o limite diário
-  perform pg_temp.reset_ws(ws); perform pg_temp.acct(ws, 'basico', 1, 2, 1, 2);
-  insert into public.billing_grants (workspace_id, resource, amount, reason, request_id, granted_by) values (ws, 'ai', 5, 'teste', gen_random_uuid(), u);
-  perform public.vi_reserve_ai(ws, null, 'y1'); perform public.vi_reserve_ai(ws, null, 'y2');
-  perform pg_temp.expect_error(format('select public.vi_reserve_ai(%L, null, ''y3'')', ws), 'Limite diário de créditos atingido.');
+  perform pg_temp.reset_ws(ws); perform pg_temp.acct(ws, 'profissional', 1, 2, 1, 2);
+  insert into public.billing_grants (unit, workspace_id, resource, amount, reason, request_id, granted_by) values ('credito', ws, 'ai', 5, 'teste', gen_random_uuid(), u);
+  perform pg_temp.ai_reserve(ws, null, 'y1'); perform pg_temp.ai_reserve(ws, null, 'y2');
+  perform pg_temp.expect_error(format('select pg_temp.ai_reserve(%L, null, ''y3'')', ws), 'Limite diário de créditos atingido.');
   -- extras não expiram: crédito concedido há 40 dias continua valendo; franquia usada no mês passado não pesa neste mês
-  perform pg_temp.reset_ws(ws); perform pg_temp.acct(ws, 'basico', 1, 10, 1, 10);
-  insert into public.billing_grants (workspace_id, resource, amount, reason, request_id, granted_by, created_at) values (ws, 'ai', 3, 'antigo', gen_random_uuid(), u, now() - interval '40 days');
+  perform pg_temp.reset_ws(ws); perform pg_temp.acct(ws, 'profissional', 1, 10, 1, 10);
+  insert into public.billing_grants (unit, workspace_id, resource, amount, reason, request_id, granted_by, created_at) values ('credito', ws, 'ai', 3, 'antigo', gen_random_uuid(), u, now() - interval '40 days');
   insert into public.billing_usage (workspace_id, resource, state, ref_key, day, month) values (ws, 'ai', 'confirmado', 'mes-passado', (public.vi_today() - interval '40 days')::date, date_trunc('month', public.vi_today() - interval '40 days')::date);
   perform pg_temp.eq('extra antigo vale', pg_temp.bal(ws, 'ai', 'extra'), 3);
   perform pg_temp.eq('franquia do mês passado não pesa', pg_temp.bal(ws, 'ai', 'month_used'), 0);
@@ -195,7 +201,7 @@ declare ws uuid; m uuid; k int;
 begin
   select _ctx.ws into ws from _ctx; perform pg_temp.reset_ws(ws);
   perform pg_temp.acct(ws, 'profissional', 100, 100, 100, 100, true); perform pg_temp.queue_ready(ws);
-  perform pg_temp.expect_error(format('select public.vi_reserve_ai(%L, null, ''s0'')', ws), 'Consumo suspenso%');
+  perform pg_temp.expect_error(format('select pg_temp.ai_reserve(%L, null, ''s0'')', ws), 'Consumo suspenso%');
   perform pg_temp.expect_error(format('select pg_temp.mk_msg(%L, 10)', ws), 'Consumo suspenso%');                            -- fila recusa
   perform pg_temp.acct(ws, 'profissional', 100, 100, 100, 100, false);
   m := pg_temp.mk_msg(ws, 11);
@@ -237,11 +243,11 @@ begin
   perform public.vi_complete_job(q, true, 'wamid.1', null, false, false);
   perform pg_temp.eq('conclusão repetida não duplica', (select count(*)::int from public.billing_usage where message_id = m), 1);
   -- liquidar a IA duas vezes não muda o resultado nem confunde recursos
-  a := public.vi_reserve_ai(ws, null, 'dup1');
-  perform public.vi_settle_usage(a, true, 'p', 'm', 1, 1); perform public.vi_settle_usage(a, false, 'p', 'm', 1, 1);
+  a := pg_temp.ai_reserve(ws, null, 'dup1');
+  perform pg_temp.ai_settle(a, true, 'p', 'm', 1, 1); perform pg_temp.ai_settle(a, false, 'p', 'm', 1, 1);
   perform pg_temp.eq('2ª liquidação ignorada', (select state from public.billing_usage where id = a), 'confirmado');
   select id into wa_usage from public.billing_usage where message_id = m;
-  perform public.vi_settle_usage(wa_usage, false, null, null, null, null);
+  perform pg_temp.ai_settle(wa_usage, false, null, null, null, null);
   perform pg_temp.eq('liquidar IA não mexe em WhatsApp', (select state from public.billing_usage where id = wa_usage), 'confirmado');
   -- resultado incerto é cobrado; recusa clara do provedor é estornada
   m := pg_temp.mk_msg(ws, 21); perform pg_temp.claim_n(); select id into q from public.intelligence_queue where message_id = m;
@@ -267,14 +273,14 @@ begin
   perform pg_temp.eq('índice de reserva única', (select count(*)::int from pg_indexes where indexname = 'billing_usage_one_reservation' and indexdef like '%UNIQUE%'), 1);
   perform pg_temp.eq('unique (empresa, recurso, referência)', (select count(*)::int from pg_constraint where conrelid = 'public.billing_usage'::regclass and contype = 'u' and pg_get_constraintdef(oid) like '%workspace_id, resource, ref_key%'), 1);
   -- a reserva realmente segura o cadeado da empresa
-  perform pg_temp.acct(ws, 'basico', 5, 5, 5, 5);
-  perform public.vi_reserve_ai(ws, null, 'lock1');
+  perform pg_temp.acct(ws, 'profissional', 5, 5, 5, 5);
+  perform pg_temp.ai_reserve(ws, null, 'lock1');
   key := hashtextextended(ws::text, 0);
   if not exists (select 1 from pg_locks where locktype = 'advisory' and pid = pg_backend_pid() and ((classid::bigint << 32) | objid::bigint) = key) then raise exception 'FALHA: a reserva não segura o cadeado da empresa'; end if;
   -- no limite exato, só uma de duas tentativas passa
-  perform pg_temp.reset_ws(ws); perform pg_temp.acct(ws, 'basico', 1, 5, 1, 5);
-  perform public.vi_reserve_ai(ws, null, 'last1');
-  perform pg_temp.expect_error(format('select public.vi_reserve_ai(%L, null, ''last2'')', ws), 'Limite mensal de créditos atingido.');
+  perform pg_temp.reset_ws(ws); perform pg_temp.acct(ws, 'profissional', 1, 5, 1, 5);
+  perform pg_temp.ai_reserve(ws, null, 'last1');
+  perform pg_temp.expect_error(format('select pg_temp.ai_reserve(%L, null, ''last2'')', ws), 'Créditos de IA insuficientes.');
   raise notice 'OK 6: serialização por empresa (cadeados, índices únicos, limite exato)';
 end $$;
 
@@ -318,13 +324,13 @@ begin
   perform pg_temp.expect_error_as(u, 'authenticated', 'select public.vi_admin_refund(gen_random_uuid())', 'Acesso restrito à Vortan.');
   -- funções internas (backend) não são executáveis pela API pública
   perform pg_temp.expect_error_as(u, 'authenticated', format('select public.vi_balance(%L, ''ai'')', o), 'permission denied%');
-  perform pg_temp.expect_error_as(u, 'authenticated', format('select public.vi_reserve_ai(%L, null, ''hack'')', ws), 'permission denied%');
+  perform pg_temp.expect_error_as(u, 'authenticated', format('select public.vi_ai_reserve(%L, null, ''hack'', 1, 0)', ws), 'permission denied%');
   perform pg_temp.expect_error_as(u, 'authenticated', 'select public.vi_claim_queue(10)', 'permission denied%');
   perform pg_temp.expect_error_as(u, 'authenticated', format('select public.vi_enqueue_auto(%L, 1, ''X'', ''27998123401'', ''orcamento'', ''oi'', ''k'', null)', ws), 'permission denied%');
   perform pg_temp.expect_error_as(null, 'anon', 'select public.vi_inbound(''pn'', ''5527998123401'', ''parar'', ''id'', false, true)', 'permission denied%');
   -- lista fechada de funções expostas: qualquer função vi_* nova precisa ser decidida aqui
   select string_agg(p.oid::regprocedure::text, ', ') into bad from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like 'vi\_%'
-    and has_function_privilege('authenticated', p.oid, 'execute') and p.proname <> all (array['vi_save_settings','vi_set_contact','vi_create_message','vi_edit_message','vi_approve_message','vi_reject_message','vi_confirm_manual_send','vi_record_reply','vi_set_outcome','vi_usage_summary','vi_is_platform_admin','vi_admin_overview','vi_admin_history','vi_admin_save_plan','vi_admin_save_rate','vi_admin_set_account','vi_admin_grant','vi_admin_refund','vi_admin_finance','vi_admin_record_payment']);
+    and has_function_privilege('authenticated', p.oid, 'execute') and p.proname <> all (array['vi_save_settings','vi_set_contact','vi_create_message','vi_edit_message','vi_approve_message','vi_reject_message','vi_confirm_manual_send','vi_record_reply','vi_set_outcome','vi_usage_summary','vi_is_platform_admin','vi_admin_overview','vi_admin_history','vi_admin_save_plan','vi_admin_save_rate','vi_admin_set_account','vi_admin_grant','vi_admin_refund','vi_admin_finance','vi_admin_record_payment','vi_ai_history','vi_create_topup_order','vi_admin_set_cycle']);
   if bad is not null then raise exception 'FALHA: funções executáveis por usuários logados fora da lista: %', bad; end if;
   select string_agg(p.oid::regprocedure::text, ', ') into bad from pg_proc p where p.pronamespace = 'public'::regnamespace and p.proname like 'vi\_%' and has_function_privilege('anon', p.oid, 'execute');
   if bad is not null then raise exception 'FALHA: funções executáveis por visitantes: %', bad; end if;
@@ -467,20 +473,20 @@ begin
   perform pg_temp.eq('sem preço = sem margem estimada', f->'row'->>'estimated_margin' is null, true);
   if (f->'totals'->>'companies_without_price')::int < 1 then raise exception 'FALHA: empresas sem preço não foram contadas'; end if;
   -- o Admin define o preço e o custo por unidade
-  perform pg_temp.as_user(u, 'authenticated', 'select public.vi_admin_save_plan(''basico'', 100, 100, 100, 100, 1, 99.90)');
+  perform pg_temp.as_user(u, 'authenticated', 'select public.vi_admin_save_plan(''basico'', 0, 100, 100, 100, 1, 99.90)');
   perform pg_temp.as_user(u, 'authenticated', 'select public.vi_admin_save_rate(''ai'', 0.10)');
   perform pg_temp.eq('preço salvo', (select monthly_price from public.billing_plans where id = 'basico'), 99.90);
-  perform pg_temp.expect_error_as(u, 'authenticated', 'select public.vi_admin_save_plan(''basico'', 100, 100, 100, 100, 1, 10.005)', 'O preço aceita no máximo 2 casas decimais.');
-  perform pg_temp.expect_error_as(u, 'authenticated', 'select public.vi_admin_save_plan(''basico'', 100, 100, 100, 100, 1, -5)', '%check constraint%');
+  perform pg_temp.expect_error_as(u, 'authenticated', 'select public.vi_admin_save_plan(''basico'', 0, 100, 100, 100, 1, 10.005)', 'O preço aceita no máximo 2 casas decimais.');
+  perform pg_temp.expect_error_as(u, 'authenticated', 'select public.vi_admin_save_plan(''basico'', 0, 100, 100, 100, 1, -5)', '%check constraint%');
   perform pg_temp.expect_error_as(u, 'authenticated', 'select public.vi_admin_save_plan(''nao_existe'', 1, 1, 1, 1, 1, 1)', 'Plano não encontrado.');
-  perform pg_temp.as_user(u, 'authenticated', 'select public.vi_admin_save_plan(''basico'', 100, 100, 100, 100)');             -- 5 argumentos (app antigo) mantém preço e limite
+  perform pg_temp.as_user(u, 'authenticated', 'select public.vi_admin_save_plan(''basico'', 0, 100, 100, 100)');             -- 5 argumentos (app antigo) mantém preço e limite
   perform pg_temp.eq('app antigo não apaga o preço', (select monthly_price from public.billing_plans where id = 'basico'), 99.90);
   -- consumo: só o confirmado entra no custo (reservado e estornado não)
-  a := public.vi_reserve_ai(ws, null, 'f1'); perform public.vi_settle_usage(a, true, 'p', 'm', 1, 1);
-  a := public.vi_reserve_ai(ws, null, 'f2'); perform public.vi_settle_usage(a, true, 'p', 'm', 1, 1);
-  a := public.vi_reserve_ai(ws, null, 'f3'); perform public.vi_settle_usage(a, true, 'p', 'm', 1, 1);
-  a := public.vi_reserve_ai(ws, null, 'f4'); perform public.vi_settle_usage(a, false, null, null, null, null);
-  perform public.vi_reserve_ai(ws, null, 'f5');
+  a := pg_temp.ai_reserve(ws, null, 'f1'); perform pg_temp.ai_settle(a, true, 'p', 'm', 1, 1);
+  a := pg_temp.ai_reserve(ws, null, 'f2'); perform pg_temp.ai_settle(a, true, 'p', 'm', 1, 1);
+  a := pg_temp.ai_reserve(ws, null, 'f3'); perform pg_temp.ai_settle(a, true, 'p', 'm', 1, 1);
+  a := pg_temp.ai_reserve(ws, null, 'f4'); perform pg_temp.ai_settle(a, false, null, null, null, null);
+  perform pg_temp.ai_reserve(ws, null, 'f5');
   f := pg_temp.fin(u, ws, cur);
   perform pg_temp.eq('receita estimada', (f->'row'->>'estimated_revenue')::numeric, 99.90);
   perform pg_temp.eq('custo estimado', (f->'row'->>'estimated_cost')::numeric, 0.30);
@@ -534,9 +540,9 @@ do $$
 declare ws uuid; u uuid; a uuid;
 begin
   select _ctx.ws, _ctx.member into ws, u from _ctx; perform pg_temp.reset_ws(ws);
-  perform pg_temp.acct(ws, 'basico', 100, 100, 100, 100);
+  perform pg_temp.acct(ws, 'profissional', 100, 100, 100, 100);
   insert into public.platform_admins (user_id) values (u) on conflict do nothing;
-  a := public.vi_reserve_ai(ws, null, 'r1'); perform public.vi_settle_usage(a, true, 'p', 'm', 1, 1);
+  a := pg_temp.ai_reserve(ws, null, 'r1'); perform pg_temp.ai_settle(a, true, 'p', 'm', 1, 1);
   perform pg_temp.as_user(u, 'authenticated', format('select public.vi_admin_refund(%L)', a));
   perform pg_temp.expect_error_as(u, 'authenticated', format('select public.vi_admin_refund(%L)', a), 'Só consumo confirmado pode ser estornado%');
   perform pg_temp.eq('estornado uma vez', (select state from public.billing_usage where id = a), 'estornado');

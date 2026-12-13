@@ -37,9 +37,36 @@ export function creditAlerts() {
   });
 }
 const alertNotes = () => creditAlerts().map(a => `<div class="note">${esc(a)}</div>`).join('');
+const n = v => Number(v || 0).toLocaleString('pt-BR');
+const paidAI = b => !!b?.plan && b.plan_id !== 'basico';
+function aiCredits(b) {
+  if (b.plan_id === 'basico' || !b.plan) return '<p><b>IA:</b> disponível somente nos planos pagos (Profissional e Empresarial).</p>';
+  const received = b.received ?? Number(b.month_limit) + Math.max(b.extra, 0), used = b.used ?? b.month_used;
+  const available = b.suspended ? 0 : b.available ?? Math.max(b.month_limit - b.month_used, 0) + Math.max(b.extra, 0);
+  const warn = b.suspended ? 'Consumo de IA suspenso.' : available <= 0 ? 'Créditos de IA esgotados.' : available <= received * 0.2 ? 'Saldo de créditos de IA baixo.' : '';
+  return `<p><b>IA:</b> saldo de ${n(available)} créditos · plano ${esc(b.plan)}<br><small class="mu">Recebidos: ${n(received)} · consumidos: ${n(used)}${b.cycle_end ? ` · renova em ${fmtDate(b.cycle_end)}` : ''}</small></p>
+<progress max="${Math.max(Number(received), 1)}" value="${Number(used)}" aria-label="Utilização dos créditos de IA" style="width:100%"></progress>
+${warn ? `<div class="note">${warn}</div>` : ''}<div class="actions" style="margin:8px 0"><button class="btn sm p" type="button" id="ai-buy">Comprar 20.000 créditos (R$ 20)</button><button class="btn sm" type="button" id="ai-history">Histórico de consumo</button></div>`;
+}
 function credits() {
   if (!intel.usage) return '';
-  return `<section class="card" style="margin-bottom:14px"><h2>Créditos</h2>${Object.entries(RES).map(([k, name]) => { const b = intel.usage[k]; return `<p><b>${name}:</b> ${b.suspended ? 'consumo suspenso' : b.plan ? `${b.month_used}/${b.month_limit} no mês · ${b.day_used}/${b.day_limit} hoje · ${b.extra} extra(s) · plano ${esc(b.plan)}` : 'sem plano ativo'}</p>`; }).join('')}<small class="mu">O envio manual pelo WhatsApp não consome créditos.</small></section>`;
+  const b = intel.usage.whatsapp;
+  return `<section class="card" style="margin-bottom:14px"><h2>Créditos</h2>${aiCredits(intel.usage.ai)}<p><b>${RES.whatsapp}:</b> ${b.suspended ? 'consumo suspenso' : b.plan ? `${b.month_used}/${b.month_limit} no mês · ${b.day_used}/${b.day_limit} hoje · ${b.extra} extra(s) · plano ${esc(b.plan)}` : 'sem plano ativo'}</p><small class="mu">O envio manual pelo WhatsApp não consome créditos.</small></section>`;
+}
+async function aiHistory() {
+  const { data: h, error } = await store.supabase.rpc('vi_ai_history', { p_ws: store.workspaceId });
+  if (error || !h) { store.toast(error?.message || 'Sem histórico.'); return; }
+  const state = { confirmado: 'consumido', reservado: 'em processamento', estornado: 'devolvido' };
+  const row = t => `<div class="row"><small>${t}</small></div>`;
+  openModal({ title: 'Histórico de créditos de IA', submitLabel: 'Fechar',
+    body: `<h2>Consumo</h2>${h.usage.map(x => row(`${when(x.created_at)} · ${n(x.credits)} créditos · ${state[x.state] || ''}`)).join('') || empty('Sem consumo.')}<h2>Créditos extras recebidos</h2>${h.received.map(x => row(`${when(x.created_at)} · ${n(x.credits)} créditos`)).join('') || empty('Nenhum.')}` });
+}
+async function buyCredits(button) {
+  button.disabled = true;
+  button.dataset.request ||= crypto.randomUUID();   // repetir o clique não cria outro pedido
+  const { data: o, error } = await store.supabase.rpc('vi_create_topup_order', { p_ws: store.workspaceId, p_request: button.dataset.request });
+  button.disabled = false;
+  store.toast(error || !o ? error?.message || 'Não foi possível registrar o pedido.' : `Pedido ${String(o.id).slice(0, 8)} registrado. O pagamento online ainda não está disponível: fale com a Vortan.`);
 }
 
 export function homeCard() {
@@ -150,7 +177,7 @@ async function act(action, m) {
     if (await call('vi_set_outcome', { p_id: m.id, p_outcome: action === 'won' ? 'recuperado' : 'sem_interesse' })) { if (action === 'won') { touchClient(store.data, m.client_id); store.save(); } await reload(); }
   } else if (action === 'edit') {
     const ui = openModal({
-      title: 'Editar mensagem', body: `${areaField('Mensagem', 'ed-body', m.body, { rows: 6, attrs: 'maxlength="1000" required' })}${intel.integrations.ai ? '<button type="button" class="btn sm" id="ed-ai">Sugerir texto com IA</button>' : ''}`,
+      title: 'Editar mensagem', body: `${areaField('Mensagem', 'ed-body', m.body, { rows: 6, attrs: 'maxlength="1000" required' })}${intel.integrations.ai && (!intel.usage || paidAI(intel.usage.ai)) ? '<button type="button" class="btn sm" id="ed-ai">Sugerir texto com IA</button>' : ''}`,
       onSubmit: async el => { if (!await call('vi_edit_message', { p_id: m.id, p_body: el.querySelector('#ed-body').value })) return false; await reload(); }
     });
     const ai = ui.modal.querySelector('#ed-ai');
@@ -176,6 +203,8 @@ export function bindIntelligence(onFollowup) {
   document.querySelectorAll('[data-fu]').forEach(b => b.onclick = () => onFollowup({ clientId: Number(b.dataset.fu) }));
   document.querySelectorAll('[data-act]').forEach(b => b.onclick = () => act(b.dataset.act, intel.messages.find(m => m.id === b.dataset.id)));
   if ($('#vi-new')) $('#vi-new').onclick = newMessage;
+  if ($('#ai-buy')) $('#ai-buy').onclick = e => buyCredits(e.currentTarget);
+  if ($('#ai-history')) $('#ai-history').onclick = aiHistory;
   const form = $('#vi-settings');
   if (form) form.onsubmit = async e => {
     e.preventDefault();

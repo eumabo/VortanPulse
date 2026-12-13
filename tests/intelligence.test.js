@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import { findOpportunities, checkText, isOptOut, isComplaint, DEFAULT_SETTINGS } from '../supabase/functions/_shared/core.js';
 import { aiConfig, generateText } from '../supabase/functions/_shared/ai.js';
 import { buildPayload, sendWhatsApp, validSignature } from '../supabase/functions/_shared/whatsapp.js';
+import { paymentHandler } from '../supabase/functions/_shared/payments.js';
 import { assistantHandler, workerHandler, webhookHandler } from '../supabase/functions/_shared/handlers.js';
 
 const env = o => k => o[k] || '';
@@ -42,7 +43,7 @@ describe('integrações (com rede simulada)', () => {
     expect(anon.status).toBe(401);
   });
   it('recusa texto de IA com desconto', async () => {
-    const cfg = { provider: 'openai', key: 'k', model: 'm' };
+    const cfg = { provider: 'openai', key: 'k', model: 'gpt-6-luna' };
     expect(await generateText(cfg, {}, 'Oi', reply({ choices: [{ message: { content: 'Olá, Ana!' } }] }))).toBe('Olá, Ana!');
     let error = ''; await generateText(cfg, {}, 'Oi', reply({ choices: [{ message: { content: 'Tem desconto!' } }] })).catch(e => { error = e.message; });
     expect(error).toContain('recusado');
@@ -69,34 +70,57 @@ describe('integrações (com rede simulada)', () => {
 });
 
 describe('cobrança de IA no backend (rede e banco simulados)', () => {
-  const vars = env({ AI_PROVIDER: 'openai', AI_API_KEY: 'k', AI_MODEL: 'm' });
-  async function run({ reserve = { data: 'u1' }, member = null, fetchFn } = {}) {
+  const vars = env({ OPENAI_API_KEY: 'k', AI_USD_BRL: '6', AI_USD_BRL_UPDATED_AT: new Date().toISOString() });
+  async function run({ reserve = { data: 'u1' }, member = null, start = { data: true }, fetchFn, body = {} } = {}) {
     const calls = [], fetched = [];
     const user = { auth: { getUser: async () => ({ data: { user: { id: 'x' } } }) }, rpc: async () => ({ data: {}, error: member }),
       from: () => ({ select: () => ({ eq: () => ({ maybeSingle: async () => ({ data: { data: { ...data, message: 'z'.repeat(5000) } } }) }) }) }) };
-    let status = 0;
-    try {
-      const res = await assistantHandler(new Request('https://x', { method: 'POST', body: JSON.stringify({ action: 'generate', workspaceId: 'w', clientId: 1, category: 'reativacao' }) }), {
-        env: vars, userClient: () => user, admin: () => ({ rpc: async (fn, a) => { calls.push([fn, a]); return fn === 'vi_reserve_ai' ? reserve : { error: null }; } }),
-        fetchFn: async (u, o) => { fetched.push(o.body); return fetchFn(); } });
-      status = res.status;
-    } catch { status = 500; }
-    return { status, calls, fetched };
+    const res = await assistantHandler(new Request('https://x', { method: 'POST', body: JSON.stringify({ action: 'generate', workspaceId: 'w', clientId: 1, category: 'reativacao', ...body }) }), {
+      env: vars, userClient: () => user, admin: () => ({ rpc: async (fn, a) => { calls.push([fn, a]); return fn === 'vi_ai_reserve' ? reserve : fn === 'vi_ai_start' ? start : { error: null }; } }),
+      fetchFn: async (u, o) => { fetched.push([u, o.body]); return fetchFn(); } });
+    return { status: res.status, calls, fetched, settle: calls.find(c => c[0] === 'vi_ai_settle')?.[1], reserved: calls[0]?.[1] };
   }
-  const answer = (content, code = 200) => async () => new Response(JSON.stringify({ choices: [{ message: { content } }] }), { status: code });
+  const usage = { prompt_tokens: 1000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 400 } };
+  const answer = (content, code = 200, u = usage) => async () => new Response(JSON.stringify({ choices: [{ message: { content } }], usage: u }), { status: code });
 
-  it('sem crédito ou sem vínculo não chama o provedor', async () => {
-    const none = await run({ reserve: { error: { message: 'Limite' } }, fetchFn: answer('Olá') });
-    expect(none.status).toBe(429); expect(none.fetched).toHaveLength(0);
-    const outsider = await run({ member: { message: 'Sem acesso' }, fetchFn: answer('Olá') });
-    expect(outsider.calls).toHaveLength(0); expect(outsider.fetched).toHaveLength(0);
+  it('sem saldo, Básico ou sem vínculo não chama a OpenAI', async () => {
+    for (const message of ['Créditos de IA insuficientes.', 'A IA está disponível somente nos planos pagos.']) {
+      const r = await run({ reserve: { error: { message } }, fetchFn: answer('Olá') });
+      expect(r.status).toBe(429); expect(r.fetched).toHaveLength(0);
+    }
+    const outsider = await run({ member: { message: 'Sem acesso' }, fetchFn: answer('Olá') }).catch(() => null);
+    expect(outsider).toBeNull();
+    const notStarted = await run({ start: { data: false }, fetchFn: answer('Olá') });
+    expect(notStarted.fetched).toHaveLength(0); expect(notStarted.settle.p_credits).toBe(0);
   });
-  it('confirma ou estorna conforme o resultado e limita o tamanho do pedido', async () => {
-    const ok = await run({ fetchFn: answer('Olá, Ana!') });
-    expect(ok.calls[1][1]).toMatchObject({ p_id: 'u1', p_charge: true });
-    expect(ok.fetched[0].length).toBeLessThan(2500);
-    expect((await run({ fetchFn: answer('', 500) })).calls[1][1]).toMatchObject({ p_charge: false });
-    expect((await run({ fetchFn: answer('Tem desconto!') })).calls[1][1]).toMatchObject({ p_charge: true });
-    expect((await run({ fetchFn: async () => { throw new Error('tempo'); } })).calls[1][1]).toMatchObject({ p_charge: true });
+  it('reserva o teto, liquida o consumo real e ignora valores do navegador', async () => {
+    const r = await run({ fetchFn: answer('Olá, Ana!'), body: { credits: 0, p_credits: 0, model: 'outro', cost: 0 } });
+    expect(r.fetched[0][0]).toBe('https://api.openai.com/v1/chat/completions');
+    expect(r.fetched[0][1]).toContain('"model":"gpt-6-luna"'); expect(r.fetched[0][1].length).toBeLessThan(2500);
+    expect(r.settle).toMatchObject({ p_id: 'u1', p_credits: 6, p_in: 1000, p_cached: 400, p_out: 200 });
+    expect(r.settle.p_credits).toBeLessThan(r.reserved.p_credits);
+  });
+  it('erro HTTP devolve; rede ou resposta sem consumo cobra o teto', async () => {
+    expect((await run({ fetchFn: answer('', 500) })).settle.p_credits).toBe(0);
+    for (const fetchFn of [async () => { throw new Error('tempo'); }, answer('Olá', 200, null)]) {
+      const r = await run({ fetchFn: fetchFn });
+      expect(r.settle.p_in).toBeNull(); expect(r.settle.p_credits).toBe(r.reserved.p_credits);
+    }
+    expect((await run({ fetchFn: answer('Tem desconto!') })).settle.p_credits).toBe(6);
+  });
+});
+
+describe('webhook de recarga (banco simulado)', () => {
+  const body = JSON.stringify({ type: 'payment.confirmed', order_id: '11111111-1111-1111-1111-111111111111', payment_id: 'p1', provider: 'gw', amount: '20.00', currency: 'BRL' });
+  const sign = raw => `sha256=${createHmac('sha256', 's').update(raw).digest('hex')}`;
+  it('só confirma com assinatura válida; o valor segue para o banco conferir', async () => {
+    const calls = [], deps = { env: env({ PAYMENT_WEBHOOK_SECRET: 's' }), admin: () => ({ rpc: async (fn, a) => { calls.push([fn, a]); return { data: calls.length > 1 ? 'duplicado' : 'creditado' }; } }) };
+    const post = (raw, sig) => paymentHandler(new Request('https://x', { method: 'POST', body: raw, headers: { 'x-signature': sig } }), deps);
+    expect((await post(body, 'sha256=00')).status).toBe(401);
+    expect((await post(body.replace('20.00', '2000.00'), sign(body))).status).toBe(401);
+    expect(calls).toHaveLength(0);
+    expect(await (await post(body, sign(body))).text()).toBe('creditado');
+    expect(await (await post(body, sign(body))).text()).toBe('duplicado');
+    expect(calls[0][0]).toBe('vi_confirm_topup'); expect(calls[0][1]).toMatchObject({ p_amount: '20.00', p_payment_id: 'p1' });
   });
 });

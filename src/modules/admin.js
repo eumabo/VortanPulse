@@ -26,7 +26,7 @@ async function loadFinance(mine = generation) {
   if (fin && !finMonth) finMonth = String(fin.month).slice(0, 7);
 }
 
-const FIELDS = [['ai_monthly', 'IA/mês'], ['wa_monthly', 'WhatsApp/mês'], ['ai_daily', 'IA/dia'], ['wa_daily', 'WhatsApp/dia']];
+const FIELDS = [['ai_monthly', 'Créditos IA/mês'], ['wa_monthly', 'WhatsApp/mês'], ['ai_daily', 'IA/dia'], ['wa_daily', 'WhatsApp/dia']];
 const num = v => String(v).trim() === '' ? null : Number(v);
 const valid = v => v === null || (Number.isInteger(v) && v >= 0);
 const PLAN_FIELDS = [...FIELDS, ['automations_max', 'Automações ativas']];
@@ -49,7 +49,7 @@ export function renderAdmin() {
   return `${head}<section class="card" style="margin-bottom:14px"><h2>Empresas</h2><p class="mu">Custo estimado no mês: ${money(total)}</p>${data.companies.length ? `<div class="tw"><table><thead><tr><th>Empresa</th><th>Situação</th><th>IA</th><th>WhatsApp</th><th>Custo no mês</th><th></th></tr></thead><tbody>${data.companies.map(c => `<tr><td>${esc(c.name || 'Sem nome')}<br><small>${esc(String(c.id).slice(0, 8))} · ${esc(c.ai.plan || '—')}${automations(c)}</small></td><td>${state(c)}</td><td>${usage(c.ai)}</td><td>${usage(c.whatsapp)}</td><td>${money(Number(c.cost))}</td><td class="actions"><button class="btn sm" data-acc="${c.id}">Limites</button><button class="btn sm" data-grant="${c.id}">Crédito extra</button><button class="btn sm" data-log="${c.id}">Histórico</button></td></tr>`).join('')}</tbody></table></div>` : empty('Nenhuma empresa cadastrada.')}</section>
 ${financeCard()}
 <section class="card settings-card" style="margin-bottom:14px"><h2>Planos</h2>${data.plans.map(p => `<form data-plan="${p.id}"><h3>${esc(p.name)}</h3><div class="fg">${PLAN_FIELDS.map(([k, l]) => field(l, `${p.id}-${k}`, { type: 'number', value: p[k] ?? '', required: true })).join('')}${field('Preço mensal (R$)', `${p.id}-price`, { value: p.monthly_price ?? '', placeholder: 'não configurado', attrs: 'inputmode="decimal"' })}</div><button class="btn sm" type="submit">Salvar ${esc(p.name)}</button></form>`).join('')}</section>
-<form class="card settings-card" id="ad-rates"><h2>Custo estimado por unidade (R$)</h2><div class="fg">${field('1 geração de IA', 'rate-ai', { value: data.rates.ai, required: true })}${field('1 mensagem pela API', 'rate-wa', { value: data.rates.whatsapp, required: true })}</div><button class="btn sm" type="submit">Salvar custos</button></form>`;
+<form class="card settings-card" id="ad-rates"><h2>Custo estimado por unidade (R$)</h2><p class="mu">O custo da IA é calculado pelos tokens de cada chamada.</p><div class="fg">${field('1 mensagem pela API', 'rate-wa', { value: data.rates.whatsapp, required: true })}</div><button class="btn sm" type="submit">Salvar custos</button></form>`;
 }
 
 const done = async ok => { if (ok) { store.toast('Salvo.'); await loadAdmin(); } return ok; };
@@ -59,11 +59,13 @@ function account(c) {
   const a = c.account || {};
   openModal({
     title: `Limites — ${c.name || 'Empresa'}`,
-    body: `<div class="fg">${selectField('Plano', 'ac-plan', [['', 'Sem plano (bloqueado)'], ...data.plans.map(p => [p.id, p.name])], a.plan_id || '', { wide: true })}${FIELDS.map(([k, l]) => field(`${l} (vazio = plano)`, `ac-${k}`, { type: 'number', value: a[k] ?? '' })).join('')}</div><label><input type="checkbox" id="ac-off" ${a.suspended ? 'checked' : ''}> Suspender consumo pago</label>`,
+    body: `<div class="fg">${selectField('Plano', 'ac-plan', [['', 'Sem plano (bloqueado)'], ...data.plans.map(p => [p.id, p.name])], a.plan_id || '', { wide: true })}${FIELDS.map(([k, l]) => field(`${l} (vazio = plano)`, `ac-${k}`, { type: 'number', value: a[k] ?? '' })).join('')}${field('Início do ciclo (vazio = manter)', 'ac-cycle', { type: 'date' })}</div><label><input type="checkbox" id="ac-off" ${a.suspended ? 'checked' : ''}> Suspender consumo pago</label>`,
     onSubmit: async (m, fail) => {
       const v = Object.fromEntries(FIELDS.map(([k]) => [k, num(m.querySelector(`#ac-${k}`).value)]));
       if (!Object.values(v).every(valid)) return fail('Use números inteiros, zero ou maiores.');
-      return done(await call('vi_admin_set_account', { p_ws: c.id, p_plan: m.querySelector('#ac-plan').value || null, p_suspended: m.querySelector('#ac-off').checked, p_ai_monthly: v.ai_monthly, p_wa_monthly: v.wa_monthly, p_ai_daily: v.ai_daily, p_wa_daily: v.wa_daily }));
+      const cycle = m.querySelector('#ac-cycle').value;
+      const saved = await call('vi_admin_set_account', { p_ws: c.id, p_plan: m.querySelector('#ac-plan').value || null, p_suspended: m.querySelector('#ac-off').checked, p_ai_monthly: v.ai_monthly, p_wa_monthly: v.wa_monthly, p_ai_daily: v.ai_daily, p_wa_daily: v.wa_daily });
+      return done(saved && (!cycle || await call('vi_admin_set_cycle', { p_ws: c.id, p_anchor: cycle })));
     }
   });
 }
@@ -122,7 +124,7 @@ export function bindAdmin() {
   });
   document.getElementById('ad-rates').onsubmit = async e => {
     e.preventDefault();
-    const costs = [['ai', 'rate-ai'], ['whatsapp', 'rate-wa']].map(([r, id]) => [r, Number(document.getElementById(id).value.replace(',', '.'))]);
+    const costs = [['whatsapp', 'rate-wa']].map(([r, id]) => [r, Number(document.getElementById(id).value.replace(',', '.'))]);
     if (costs.some(([, v]) => !Number.isFinite(v) || v < 0)) { store.toast('Informe valores válidos.'); return; }
     for (const [p_resource, p_cost] of costs) if (!await call('vi_admin_save_rate', { p_resource, p_cost })) return;
     await done(true);
